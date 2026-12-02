@@ -16,6 +16,8 @@ const el = {
 };
 
 const DEFAULT_HOTKEY = 'Ctrl+Alt+KeyL';
+/** Combinations that almost every app uses itself; a global hotkey takes them away from those apps. */
+const COMMON_SHORTCUTS = ['Ctrl+Tab', 'Ctrl+Shift+Tab', 'Alt+Tab', 'Alt+F4', 'Ctrl+Space', ...'ACFNOPSTVWXYZ'.split('').map((k) => `Ctrl+Key${k}`)];
 /** Bump when icon extraction improves, so existing icons are fetched again once. */
 const ICON_VERSION = 2;
 
@@ -357,40 +359,51 @@ const fileName = (target) => target.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
 const folderLabel = (path) => fileName(path) || path;
 const isLocalFile = (t) => !isUrl(t) && !isShell(t);
 
-/** If a shortcut's file is gone, looks for the same file name in the shortcuts folder and points the item at it. */
-async function relink(item) {
-  const folder = data.settings.shortcutsFolder;
-  if (!folder || !isLocalFile(item.target)) return false;
-  const [gone] = await invoke('missing_paths', { paths: [item.target] });
-  if (!gone) return false;
-  const found = await invoke('find_in_folder', { folder, names: [fileName(item.target)] });
-  const hit = found[fileName(item.target).toLowerCase()];
-  if (!hit) return false;
-  item.target = hit;
-  save();
-  return true;
+const healing = new Map();
+
+/**
+ * Makes sure a shortcut still leads somewhere. Apps such as Roblox move to a new folder on every update, and
+ * installers re-create their shortcuts; the app repairs the shortcut from that (see `heal` in shell.rs).
+ * Every shortcut with the same target is updated along with it. Resolves to whether it works now.
+ */
+function heal(item) {
+  if (isUrl(item.target)) return Promise.resolve(true);
+  const old = item.target;
+  if (healing.has(old)) return healing.get(old);
+  const job = invoke('heal_target', { target: old, name: item.name, folder: data.settings.shortcutsFolder })
+    .then((r) => {
+      if (!r.repaired) return r.alive;
+      const affected = allItems().filter((i) => i.target === old);
+      affected.forEach((i) => { i.target = r.target; });
+      save();
+      render();
+      // The old icon was usually the blank "missing program" one.
+      fetchIcon(r.target).then((icon) => {
+        if (!icon) return;
+        affected.forEach((i) => { i.icon = icon; });
+        save();
+        render();
+      });
+      return r.alive;
+    })
+    .catch((e) => { logProblem(`repair failed: ${e}`); return true; })
+    .finally(() => healing.delete(old));
+  healing.set(old, job);
+  return job;
 }
 
 async function launchItem(item, { admin = false, keepOpen = false } = {}) {
-  const run = () => invoke('launch', { target: item.target, args: item.args || '', admin: admin || item.admin });
+  const works = await heal(item);
   try {
-    try {
-      await run();
-    } catch (first) {
-      if (!(await relink(item))) throw first;
-      await run();
-    }
+    await invoke('launch', { target: item.target, args: item.args || '', admin: admin || item.admin });
     item.uses = (item.uses || 0) + 1;
     save();
     if (data.settings.closeAfterLaunch && !keepOpen) hideWindow();
   } catch (e) {
-    const [gone] = isLocalFile(item.target) ? await invoke('missing_paths', { paths: [item.target] }).catch(() => []) : [];
-    if (!gone) return showToast(String(e), { error: true });
-    if (data.settings.shortcutsFolder) {
-      showToast(`"${item.name}" was not found, not even in your shortcuts folder.`, { error: true });
-    } else {
-      showToast(`"${item.name}" was moved or deleted. Choose your shortcuts folder in Settings to find it again.`, { error: true, action: { label: 'Settings', run: openSettings } });
-    }
+    const message = works
+      ? String(e)
+      : `"${item.name}" no longer works: the program it opens was moved, updated or uninstalled, and no working copy was found. Add it again, or edit it to point at the right file.`;
+    showToast(message, { error: true, action: { label: 'Edit', run: () => openItemDialog(item) } });
   }
 }
 
@@ -479,7 +492,10 @@ async function pickAndAdd(directory) {
 async function importDesktop() {
   const found = await invoke('desktop_shortcuts');
   const known = new Set(allItems().map((i) => i.target.toLowerCase()));
-  const fresh = found.filter((f) => !known.has(f.path.toLowerCase()));
+  // Installers put their shortcut back on the desktop after every update. One that is already in the launcher
+  // (moved to the shortcuts folder earlier) is not added a second time.
+  const inFolder = new Set(allItems().filter((i) => inShortcutsFolder(i.target)).map((i) => fileName(i.target).toLowerCase()));
+  const fresh = found.filter((f) => !known.has(f.path.toLowerCase()) && !inFolder.has(fileName(f.path).toLowerCase()));
   if (!fresh.length) return showToast('Nothing new on your desktop');
 
   let target = data.groups.find((g) => g.name === 'Desktop');
@@ -511,34 +527,35 @@ async function importFromFolder() {
   await addEntries(fresh.map((f) => ({ name: f.name, target: f.path })), target.id);
 }
 
-/** Finds shortcuts whose file no longer exists and points them at the same file name in the shortcuts folder. */
+let lastCheck = 0;
+
+/**
+ * Finds shortcuts that no longer lead anywhere (a deleted file, or an app that updated itself into a new folder)
+ * and repairs the ones it can. Runs at start-up, when the window is opened, and from Settings.
+ */
 async function repairBroken({ announce = true } = {}) {
-  const folder = data.settings.shortcutsFolder;
-  if (!folder) {
-    if (announce) showToast('Choose a shortcuts folder first');
-    return { fixed: 0, left: 0 };
-  }
-  const items = allItems().filter((i) => isLocalFile(i.target));
-  const gone = new Set((await invoke('missing_paths', { paths: items.map((i) => i.target) })).map((p) => p.toLowerCase()));
-  const broken = items.filter((i) => gone.has(i.target.toLowerCase()));
+  lastCheck = Date.now();
+  const items = allItems().filter((i) => !isUrl(i.target));
+  const broken = await invoke('broken_targets', { targets: [...new Set(items.map((i) => i.target))] });
   if (!broken.length) {
     if (announce) showToast('All your shortcuts work');
     return { fixed: 0, left: 0 };
   }
-  const found = await invoke('find_in_folder', { folder, names: broken.map((i) => fileName(i.target)) });
   let fixed = 0;
-  for (const item of broken) {
-    const hit = found[fileName(item.target).toLowerCase()];
-    if (hit) { item.target = hit; fixed += 1; }
+  const unfixed = [];
+  for (const target of broken) {
+    const item = allItems().find((i) => i.target === target);
+    if (!item) continue;
+    if (await heal(item)) fixed += 1; else unfixed.push(item.name);
   }
-  if (fixed) { save(); render(); }
   const left = broken.length - fixed;
+  if (unfixed.length) logProblem(`still broken: ${unfixed.join(', ')}`);
   if (announce) {
     showToast(left
-      ? `Fixed ${fixed} of ${broken.length} broken shortcuts. ${left} could not be found in your shortcuts folder.`
+      ? `Fixed ${fixed} of ${broken.length} broken shortcuts. ${left} could not be repaired: the program was probably uninstalled.`
       : `Fixed ${plural(fixed, 'broken shortcut')}.`);
   } else if (fixed) {
-    showToast(`Fixed ${plural(fixed, 'broken shortcut')} using your shortcuts folder.`);
+    showToast(`Repaired ${plural(fixed, 'shortcut')} after an app update.`);
   }
   return { fixed, left };
 }
@@ -1108,6 +1125,9 @@ function captureHotkey() {
       data.settings.hotkey = hotkey;
       save();
       button.textContent = prettyKey(hotkey);
+      if (COMMON_SHORTCUTS.includes(hotkey)) {
+        showToast(`Heads-up: other apps use ${prettyKey(hotkey)} too (switching tabs, copying, saving…). While the launcher runs, they won't receive it.`, { error: true });
+      }
     }
   };
   window.addEventListener('keydown', onKey, true);
@@ -1332,6 +1352,8 @@ function bindEvents() {
     picked.clear();
     render();
     el.search.focus();
+    // Apps may have updated themselves while the launcher sat in the tray.
+    if (!saveBlocked && Date.now() - lastCheck > 5 * 60 * 1000) repairBroken({ announce: false }).catch(logProblem);
   });
 
   webview.onDragDropEvent((event) => {
@@ -1593,7 +1615,7 @@ async function init() {
 
   appWindow.setAlwaysOnTop(data.settings.alwaysOnTop).catch(() => {});
   if (!saveBlocked && data.iconVersion < ICON_VERSION) refreshIcons({ announce: false }).catch(logProblem);
-  if (!saveBlocked && data.settings.shortcutsFolder) repairBroken({ announce: false }).catch(logProblem);
+  if (!saveBlocked) repairBroken({ announce: false }).catch(logProblem);
   if (!(await applyHotkey(data.settings.hotkey, { silent: true })) && !notice) {
     showToast(`${prettyKey(data.settings.hotkey)} is unavailable. Pick another hotkey in Settings.`, { error: true });
   }

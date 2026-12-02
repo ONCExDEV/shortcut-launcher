@@ -125,13 +125,24 @@ async fn list_folder(folder: String) -> Vec<shell::DesktopEntry> {
 }
 
 #[tauri::command]
-async fn missing_paths(paths: Vec<String>) -> Vec<String> {
-    tauri::async_runtime::spawn_blocking(move || shell::missing_paths(&paths)).await.unwrap_or_default()
+async fn broken_targets(targets: Vec<String>) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || shell::broken_targets(&targets)).await.unwrap_or_default()
 }
 
+/// Checks a shortcut before it is opened and repairs it when the app was updated, moved or re-installed.
 #[tauri::command]
-async fn find_in_folder(folder: String, names: Vec<String>) -> std::collections::HashMap<String, String> {
-    tauri::async_runtime::spawn_blocking(move || shell::find_in_folder(&folder, &names)).await.unwrap_or_default()
+async fn heal_target(app: AppHandle, target: String, name: String, folder: String) -> Result<shell::Healed, String> {
+    let s = store(&app)?;
+    let root = s.dir().join("removed-shortcuts");
+    let before = target.clone();
+    let healed = tauri::async_runtime::spawn_blocking(move || shell::heal(&target, &name, &folder, &root))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(note) = &healed.note {
+        let result = if healed.alive { "repaired" } else { "still broken" };
+        s.log(&format!("repair: {before} -> {} ({result}: {note})", healed.target));
+    }
+    Ok(healed)
 }
 
 #[tauri::command]
@@ -284,8 +295,8 @@ fn main() {
             desktop_shortcuts,
             start_apps,
             list_folder,
-            missing_paths,
-            find_in_folder,
+            broken_targets,
+            heal_target,
             place_in_folder,
             trash_shortcut_files,
             restore_shortcut_files,
