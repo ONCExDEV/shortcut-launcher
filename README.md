@@ -10,7 +10,7 @@ Press a hotkey, click or type, and it starts.
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078d4)
 ![Built with](https://img.shields.io/badge/built%20with-Tauri%20v2%20%2B%20Rust-f5a623)
 ![Size](https://img.shields.io/badge/exe-~4%20MB-3fb950)
-![License](https://img.shields.io/badge/license-MIT-blue)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 <img src="docs/demo.gif" alt="Shortcut Launcher demo" width="760">
 
@@ -162,4 +162,6 @@ Issues and pull requests are welcome. Please keep the app small and fast, and ke
 
 ## License
 
-[MIT](LICENSE)
+Copyright 2026 ONCExDEV
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE).
